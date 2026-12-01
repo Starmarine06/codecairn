@@ -19,7 +19,9 @@ use ignore::WalkBuilder;
 
 use crate::extract::extract_symbols_imports_purpose;
 use crate::format::guess_directory_role;
-use crate::resolve::{resolve_import, rust_file_crate_root, rust_module_path};
+use crate::resolve::{
+    go_modules, resolve_go, resolve_import, rust_file_crate_root, rust_module_path,
+};
 use crate::{DepGraph, DirectoryInfo, FileInfo, Language, ManifestInfo};
 
 pub(crate) fn collect_files(root: &Path, include_hidden: bool) -> Result<Vec<FileInfo>> {
@@ -438,7 +440,7 @@ fn build_import_registry(files: &[FileInfo]) -> HashMap<String, String> {
 }
 
 pub(crate) fn analyze_structure(
-    _root: &Path,
+    root: &Path,
     files: &[FileInfo],
 ) -> Result<(Vec<DirectoryInfo>, DepGraph)> {
     let mut dir_map: HashMap<String, Vec<&FileInfo>> = HashMap::new();
@@ -454,6 +456,13 @@ pub(crate) fn analyze_structure(
 
     let import_to_file = build_import_registry(files);
 
+    let go_files: Vec<&str> = files
+        .iter()
+        .filter(|f| f.language == Language::Go)
+        .map(|f| f.path.as_str())
+        .collect();
+    let go_mods = go_modules(root, go_files.iter().copied());
+
     // Resolve imports to local files.
     let mut dep_graph: DepGraph = HashMap::new();
     for file in files {
@@ -465,6 +474,11 @@ pub(crate) fn analyze_structure(
 
         let mut resolved_deps = Vec::new();
         for import in &file.imports {
+            if file.language == Language::Go {
+                let targets = resolve_go(import, &go_mods, go_files.iter().copied());
+                resolved_deps.extend(targets.into_iter().filter(|t| t != &file.path));
+                continue;
+            }
             if let Some(resolved) = resolve_import(
                 import,
                 &file.path,
@@ -522,6 +536,40 @@ mod tests {
             imports: import_s.iter().map(|s| s.to_string()).collect(),
             purpose: None,
         }
+    }
+
+    #[test]
+    fn go_imports_link_to_local_package_files_only() {
+        let root = std::env::temp_dir().join(format!("codecairn-go-{}", std::process::id()));
+        write_fixture(
+            &root,
+            "go.mod",
+            "module example.com/app // demo
+
+go 1.22
+",
+        );
+        let files = [
+            make_file(
+                "main.go",
+                Language::Go,
+                &[],
+                &["errors", "example.com/app/store"],
+            ),
+            make_file("errors.go", Language::Go, &[], &[]),
+            make_file("store/db.go", Language::Go, &[], &[]),
+            make_file(
+                "store/cache.go",
+                Language::Go,
+                &[],
+                &["example.com/application/x"],
+            ),
+            make_file("store/db_test.go", Language::Go, &[], &[]),
+        ];
+        let (_, graph) = analyze_structure(&root, &files).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(graph["main.go"], vec!["store/cache.go", "store/db.go"]);
+        assert!(graph["store/cache.go"].is_empty());
     }
 
     #[test]

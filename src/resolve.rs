@@ -7,7 +7,8 @@
 //!   - Rust `crate::` / `self::` / `super::` paths sanitized and probed as key
 //!     chains and (when a crate root is known) as `src/<path>.rs|mod.rs` files.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
 
 use crate::Language;
 
@@ -38,6 +39,64 @@ pub(crate) fn resolve_import(
     // Exact registered key: identity, stem, Python dotted module, Rust
     // `crate::...`, or a top-level crate root.
     import_to_file.get(trimmed).cloned()
+}
+
+// ---------------------------------------------------------------------------
+// Go packages
+// ---------------------------------------------------------------------------
+
+/// `(module path, directory)` for every `go.mod` at or above a Go file. The
+/// directory is relative to `root`, empty for the root itself.
+pub(crate) fn go_modules<'a>(
+    root: &Path,
+    go_files: impl Iterator<Item = &'a str>,
+) -> Vec<(String, String)> {
+    let mut dirs: BTreeSet<&str> = BTreeSet::new();
+    for file in go_files {
+        let mut dir = file;
+        while let Some((parent, _)) = dir.rsplit_once('/') {
+            dirs.insert(parent);
+            dir = parent;
+        }
+        dirs.insert("");
+    }
+    dirs.into_iter()
+        .filter_map(|dir| {
+            let text = std::fs::read_to_string(root.join(dir).join("go.mod")).ok()?;
+            let module = text
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("module "))?;
+            let module = module.split("//").next()?.trim().trim_matches('"');
+            Some((module.to_string(), dir.to_string()))
+        })
+        .collect()
+}
+
+/// A Go import names a package directory, so it resolves to every non-test file
+/// in it. Anything outside the local modules (stdlib, third party) is dropped.
+pub(crate) fn resolve_go<'a>(
+    import: &str,
+    modules: &[(String, String)],
+    go_files: impl Iterator<Item = &'a str>,
+) -> Vec<String> {
+    let package_dir = modules
+        .iter()
+        .filter_map(|(module, dir)| {
+            let rest = import.strip_prefix(module.as_str())?;
+            if !rest.is_empty() && !rest.starts_with('/') {
+                return None;
+            }
+            Some((module.len(), clean_path(&format!("{dir}{rest}"))))
+        })
+        .max_by_key(|(len, _)| *len);
+    let Some((_, package_dir)) = package_dir else {
+        return Vec::new();
+    };
+    go_files
+        .filter(|f| !f.ends_with("_test.go"))
+        .filter(|f| f.rsplit_once('/').map_or("", |(d, _)| d) == package_dir)
+        .map(str::to_string)
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
